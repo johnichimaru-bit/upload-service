@@ -1,91 +1,83 @@
+// app/api/upload/route.ts
 import { NextResponse } from "next/server";
 
-export async function OPTIONS() {
-  return NextResponse.json(
-    {},
-    {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN || "*",
-        "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
-      },
-    }
-  );
+/** Executa como Node (não Edge) para suportar uploads maiores */
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN || "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Cache-Control": "no-store",
+  };
 }
 
+/** Pré-flight CORS */
+export async function OPTIONS() {
+  return new NextResponse(null, { status: 204, headers: corsHeaders() });
+}
+
+/** Upload de imagem/vídeo para Cloudinary */
 export async function POST(req: Request) {
   try {
     const formData = await req.formData();
-    const file = formData.get("file") as File;
+    const file = formData.get("file") as File | null;
 
     if (!file) {
       return NextResponse.json(
         { error: "Nenhum arquivo enviado" },
-        {
-          status: 400,
-          headers: {
-            "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN || "*",
-          },
-        }
+        { status: 400, headers: corsHeaders() }
       );
     }
 
-    // Converte o arquivo para Buffer
-    const arrayBuffer = await file.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    // Dica enviada pelo front (resourceType) + MIME + extensão
+    const hint = (formData.get("resourceType") as string) || "";
+    const mime = file.type || "";
+    const name = (file as any)?.name || "";
 
-    // Config Cloudinary
+    const isVideo =
+      hint === "video" ||
+      mime.startsWith("video/") ||
+      /\.(mp4|mov|webm|ogv|m4v|3gp)$/i.test(name);
+
     const cloudName = process.env.CLOUDINARY_CLOUD_NAME!;
     const uploadPreset = process.env.CLOUDINARY_UPLOAD_PRESET!;
-
-    const data = new FormData();
-    data.append("file", new Blob([buffer]));
-    data.append("upload_preset", uploadPreset);
-
-    // Faz o upload pro Cloudinary
-    const uploadRes = await fetch(
-      `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
-      {
-        method: "POST",
-        body: data,
-      }
-    );
-
-    const uploadData = await uploadRes.json();
-
-    if (!uploadRes.ok) {
+    if (!cloudName || !uploadPreset) {
       return NextResponse.json(
-        { error: uploadData.error?.message || "Erro no upload" },
-        {
-          status: 500,
-          headers: {
-            "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN || "*",
-          },
-        }
+        { error: "Env CLOUDINARY_CLOUD_NAME / CLOUDINARY_UPLOAD_PRESET ausentes" },
+        { status: 500, headers: corsHeaders() }
       );
     }
 
-    // ✅ Retorna a URL final do Cloudinary
-    return NextResponse.json(
-      { url: uploadData.secure_url },
-      {
-        status: 200,
-        headers: {
-          "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN || "*",
-        },
-      }
-    );
-  } catch (err) {
+    // Envia o próprio File direto (sem converter para Buffer)
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("upload_preset", uploadPreset);
+
+    // Use 'video' quando for vídeo; 'image' para imagens; fallback 'auto' se quiser
+    const resource = isVideo
+      ? "video"
+      : (mime.startsWith("image/") || hint === "image") ? "image" : "auto";
+
+    const url = `https://api.cloudinary.com/v1_1/${cloudName}/${resource}/upload`;
+    const r = await fetch(url, { method: "POST", body: fd });
+    const data = await r.json();
+
+    if (!r.ok || !data?.secure_url) {
+      const msg = data?.error?.message || "Erro no upload Cloudinary";
+      return NextResponse.json({ error: msg }, { status: r.status || 500, headers: corsHeaders() });
+    }
+
+    // ✅ URL pública do arquivo no Cloudinary
+    return NextResponse.json({ url: data.secure_url }, { status: 200, headers: corsHeaders() });
+  } catch (err: any) {
     console.error("Erro no upload:", err);
     return NextResponse.json(
-      { error: "Erro interno no servidor" },
-      {
-        status: 500,
-        headers: {
-          "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGIN || "*",
-        },
-      }
+      { error: String(err?.message || err) },
+      { status: 500, headers: corsHeaders() }
     );
   }
 }
